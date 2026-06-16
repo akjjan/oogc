@@ -1,7 +1,8 @@
 param(
     [double]$Timelimit = 60,
     [int]$Limit = 0,
-    [string]$CondaEnv = "ogc2026"
+    [string]$CondaEnv = "ogc2026",
+    [string]$Workers = "1"
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,4 +17,5 @@ conda run -n $CondaEnv python $EvalScript `
     --instance-dir $Train1 `
     --instance-dir $Train2 `
     --timelimit $Timelimit `
-    --limit $Limit
+    --limit $Limit `
+    --workers $Workers

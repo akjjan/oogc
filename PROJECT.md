@@ -320,8 +320,19 @@ run_evaluate_training.ps1
 Windows 本机可用 PowerShell 版本，并可显式指定 conda 环境：
 
 ```powershell
-PowerShell -ExecutionPolicy Bypass -File D:\2026ogc\run_evaluate_training.ps1 -Timelimit 60 -Limit 0 -CondaEnv sgap
+PowerShell -ExecutionPolicy Bypass -File D:\2026ogc\run_evaluate_training.ps1 -Timelimit 60 -Limit 0 -CondaEnv sgap -Workers 8
 ```
+
+`evaluate_training.py` 支持实例级并行评测：
+
+```text
+--workers 1     串行，默认值
+--workers 8     同时评测 8 个实例
+--workers auto  按机器逻辑核心数自动选择，并不超过实例数量
+--workers 0     等同于 auto
+```
+
+并行只缩短本地/Colab 上“一次测试多个实例”的总耗时，不改变单个实例在官方提交环境中的运行时间。Colab 上建议先用 `--workers 4` 到 `--workers 8`，避免因为共享 CPU 资源或内存压力导致单实例变慢。
 
 底层评测脚本为：
 
