@@ -332,6 +332,220 @@ def _sequential_fallback(prob_info, block_meta, orientation_orders):
     return {"operations": _build_operations(assignments)}
 
 
+def _extract_assignments(solution):
+    assignments = {}
+    operations = solution.get("operations", {})
+
+    def time_key(value):
+        try:
+            return int(value)
+        except Exception:
+            return 0
+
+    for key in sorted(operations, key=time_key):
+        t = time_key(key)
+        for op in operations[key]:
+            block_id = int(op["block_id"])
+            item = assignments.setdefault(block_id, {"block_id": block_id})
+            if op["type"] == "ENTRY":
+                item.update({
+                    "bay_id": int(op["bay_id"]),
+                    "x": int(op["x"]),
+                    "y": int(op["y"]),
+                    "orient_idx": int(op["orient_idx"]),
+                    "entry_time": t,
+                })
+            elif op["type"] == "EXIT":
+                item["bay_id"] = int(op["bay_id"])
+                item["exit_time"] = t
+
+    required = ("bay_id", "x", "y", "orient_idx", "entry_time", "exit_time")
+    for item in assignments.values():
+        if any(name not in item for name in required):
+            return None
+    return assignments
+
+
+def _minimum_valid_position(block_data, bay, orient_idx):
+    import baseline_greedy
+
+    lx0, ly0, lx1, ly1 = baseline_greedy._block_bbox(block_data, orient_idx)
+    px_lo = math.ceil(-lx0)
+    px_hi = math.floor(bay["width"] - lx1)
+    py_lo = math.ceil(-ly0)
+    py_hi = math.floor(bay["height"] - ly1)
+    if px_lo > px_hi or py_lo > py_hi:
+        return None
+    return max(0, px_lo), max(0, py_lo)
+
+
+def _bay_schedules_from_assignments(assignments, n_bays, skip_block_id=None):
+    schedules = [[] for _ in range(n_bays)]
+    for block_id, item in assignments.items():
+        if block_id == skip_block_id:
+            continue
+        schedules[item["bay_id"]].append((item["entry_time"], item["exit_time"]))
+    for schedule in schedules:
+        schedule.sort()
+    return schedules
+
+
+def _solution_from_assignments(assignments):
+    return {
+        "operations": _build_operations(
+            [assignments[block_id] for block_id in sorted(assignments)]
+        )
+    }
+
+
+def _tardy_repair_limits(profile, remaining_time):
+    if remaining_time < 2.0:
+        return 0, 0, 0
+
+    family = profile["family"]
+    if family in ("large_broad", "long_or_tall"):
+        max_blocks, max_checks, candidates_per_block = 8, 18, 3
+    elif family in ("multi_bay", "medium_two_bay"):
+        max_blocks, max_checks, candidates_per_block = 5, 12, 3
+    else:
+        max_blocks, max_checks, candidates_per_block = 3, 8, 2
+
+    if remaining_time < 6.0:
+        max_blocks = min(max_blocks, 3)
+        max_checks = min(max_checks, 6)
+    return max_blocks, max_checks, candidates_per_block
+
+
+def _improve_tardy_empty_windows(
+    prob_info,
+    solution,
+    result,
+    orientation_orders,
+    profile,
+    deadline,
+    check_feasibility,
+):
+    if result is None or not result.get("feasible"):
+        return solution, result
+
+    assignments = _extract_assignments(solution)
+    blocks = prob_info["blocks"]
+    bays = prob_info["bays"]
+    if assignments is None or len(assignments) != len(blocks):
+        return solution, result
+
+    remaining = deadline - time.time()
+    max_blocks, max_checks, candidates_per_block = _tardy_repair_limits(profile, remaining)
+    if max_blocks <= 0 or max_checks <= 0:
+        return solution, result
+
+    import baseline_greedy
+
+    weights = prob_info.get("weights", {})
+    w1 = weights.get("w1", 1.0)
+    w3 = weights.get("w3", 1.0)
+    checks = 0
+
+    tardy_blocks = []
+    for block_id, item in assignments.items():
+        due = int(blocks[block_id]["due_date"])
+        tardiness = max(0, int(item["exit_time"]) - due)
+        if tardiness > 0:
+            tardy_blocks.append((w1 * tardiness, tardiness, item["exit_time"], block_id))
+    tardy_blocks.sort(reverse=True)
+    if not tardy_blocks:
+        return solution, result
+
+    for _weighted_tardy, _tardiness, _exit_time, block_id in tardy_blocks[:max_blocks]:
+        if checks >= max_checks or time.time() >= deadline - 0.8:
+            break
+
+        old_item = assignments[block_id]
+        block_data = blocks[block_id]
+        release = int(block_data["release_time"])
+        due = int(block_data["due_date"])
+        proc = int(block_data["processing_time"])
+        old_exit = int(old_item["exit_time"])
+        prefs = block_data["bay_preferences"]
+        pref_best = max(prefs)
+        schedules = _bay_schedules_from_assignments(assignments, len(bays), block_id)
+        candidates = []
+
+        for bay_id, bay in enumerate(bays):
+            orient_order = orientation_orders.get(block_id, range(len(block_data["shape"])))
+            for orient_idx in orient_order[:3]:
+                pos = _minimum_valid_position(block_data, bay, orient_idx)
+                if pos is None:
+                    continue
+
+                entry = baseline_greedy._empty_bay_entry(schedules[bay_id], release, proc)
+                exit_time = entry + proc
+                if exit_time >= old_exit:
+                    continue
+
+                pref_penalty = pref_best - prefs[bay_id]
+                quick_score = (
+                    w1 * max(0, exit_time - due)
+                    + w3 * pref_penalty
+                    + 1e-3 * exit_time
+                )
+                candidates.append((
+                    quick_score,
+                    exit_time,
+                    entry,
+                    bay_id,
+                    orient_idx,
+                    pos[0],
+                    pos[1],
+                ))
+
+        accepted = False
+        for _score, exit_time, entry, bay_id, orient_idx, x, y in sorted(candidates)[:candidates_per_block]:
+            if checks >= max_checks or time.time() >= deadline - 0.8:
+                break
+
+            trial_assignments = dict(assignments)
+            trial_assignments[block_id] = {
+                "block_id": block_id,
+                "bay_id": bay_id,
+                "x": x,
+                "y": y,
+                "orient_idx": orient_idx,
+                "entry_time": entry,
+                "exit_time": exit_time,
+            }
+            trial_solution = _solution_from_assignments(trial_assignments)
+            checks += 1
+
+            try:
+                trial_result = check_feasibility(prob_info, trial_solution)
+            except Exception:
+                continue
+
+            if _better(trial_result, result):
+                assignments = trial_assignments
+                solution = trial_solution
+                result = trial_result
+                accepted = True
+                break
+
+        if accepted:
+            tardy_blocks = []
+            for candidate_id, item in assignments.items():
+                due = int(blocks[candidate_id]["due_date"])
+                tardiness = max(0, int(item["exit_time"]) - due)
+                if tardiness > 0:
+                    tardy_blocks.append((
+                        w1 * tardiness,
+                        tardiness,
+                        item["exit_time"],
+                        candidate_id,
+                    ))
+            tardy_blocks.sort(reverse=True)
+
+    return solution, result
+
+
 def _profile_instance(prob_info, block_meta):
     n_bays = len(prob_info.get("bays", []))
     n_blocks = len(prob_info.get("blocks", []))
@@ -475,6 +689,15 @@ def algorithm(prob_info, timelimit=60):
             break
 
     if best_solution is not None:
+        best_solution, best_result = _improve_tardy_empty_windows(
+            prob_info,
+            best_solution,
+            best_result,
+            orientation_orders,
+            profile,
+            deadline,
+            check_feasibility,
+        )
         return best_solution
     if last_solution is not None:
         return last_solution

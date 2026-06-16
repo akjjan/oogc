@@ -35,7 +35,8 @@
               "title": "PROJECT"
             }
           }
-        ]
+        ],
+        "currentTab": 1
       }
     ],
     "direction": "vertical"
@@ -197,9 +198,13 @@
       "bases:新建数据库": false
     }
   },
-  "active": "54332747e0680c61",
+  "active": "bbc5b4cc58fd8af7",
   "lastOpenFiles": [
-    "PROJECT.md",
-    "OGC2026_getting_started.md"
+    "baseline-latest-oxXm57Lz/ogc2026/baseline/__pycache__/baseline_greedy.cpython-312.pyc",
+    "baseline-latest-oxXm57Lz/ogc2026/baseline/__pycache__/utils.cpython-312.pyc",
+    "baseline-latest-oxXm57Lz/ogc2026/baseline/__pycache__/myalgorithm.cpython-312.pyc",
+    "baseline-latest-oxXm57Lz/ogc2026/baseline/__pycache__",
+    "OGC2026_getting_started.md",
+    "PROJECT.md"
   ]
 }
