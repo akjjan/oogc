@@ -546,6 +546,248 @@ def _improve_tardy_empty_windows(
     return solution, result
 
 
+def _weighted_tardy_blocks(assignments, blocks, w1):
+    items = []
+    for block_id, item in assignments.items():
+        due = int(blocks[block_id]["due_date"])
+        tardiness = max(0, int(item["exit_time"]) - due)
+        if tardiness > 0:
+            items.append((w1 * tardiness, tardiness, int(item["exit_time"]), block_id))
+    items.sort(reverse=True)
+    return items
+
+
+def _build_reinsert_state(prob_info, assignments, removed_ids):
+    import baseline_greedy
+
+    bays = [baseline_greedy.Bay.from_dict(data, idx) for idx, data in enumerate(prob_info["bays"])]
+    blocks = prob_info["blocks"]
+    bay_rows = [[] for _ in bays]
+    bay_loads = [0.0] * len(bays)
+    base_assignments = {}
+
+    for block_id, item in assignments.items():
+        if block_id in removed_ids:
+            continue
+        copied = dict(item)
+        base_assignments[block_id] = copied
+        bay_id = copied["bay_id"]
+        block_obj = baseline_greedy.Block(
+            block_id=block_id,
+            block_data=blocks[block_id],
+            x=copied["x"],
+            y=copied["y"],
+            orient_idx=copied["orient_idx"],
+        )
+        bay_rows[bay_id].append((copied["entry_time"], copied["exit_time"], block_id, block_obj))
+        bay_loads[bay_id] += blocks[block_id]["workload"]
+
+    bay_placed = []
+    bay_schedule = []
+    for rows in bay_rows:
+        rows.sort(key=lambda row: (row[0], row[1], row[2]))
+        bay_schedule.append([(entry, exit_time) for entry, exit_time, _bid, _block in rows])
+        bay_placed.append([block for _entry, _exit_time, _bid, block in rows])
+
+    return bays, bay_placed, bay_schedule, bay_loads, base_assignments
+
+
+def _reinsert_limits(profile, remaining_time):
+    if remaining_time < 4.0:
+        return 0, 0, 0
+
+    family = profile["family"]
+    if family in ("large_broad", "long_or_tall"):
+        max_primary, max_checks, max_neighbors = 5, 12, 2
+    elif family in ("multi_bay", "medium_two_bay"):
+        max_primary, max_checks, max_neighbors = 4, 9, 1
+    elif family == "medium":
+        max_primary, max_checks, max_neighbors = 3, 6, 1
+    else:
+        max_primary, max_checks, max_neighbors = 1, 3, 1
+
+    if remaining_time < 8.0:
+        max_primary = min(max_primary, 2)
+        max_checks = min(max_checks, 5)
+        max_neighbors = 0
+    elif remaining_time < 18.0:
+        max_primary = min(max_primary, 3)
+        max_checks = min(max_checks, 7)
+        max_neighbors = 0
+    elif remaining_time < 35.0:
+        max_neighbors = min(max_neighbors, 1)
+
+    return max_primary, max_checks, max_neighbors
+
+
+def _displacement_neighbors(assignments, block_meta, blocks, primary_id, w1, max_neighbors):
+    primary = assignments[primary_id]
+    primary_release = int(blocks[primary_id]["release_time"])
+    primary_exit = int(primary["exit_time"])
+    primary_bay = primary["bay_id"]
+    candidates = []
+
+    for other_id, item in assignments.items():
+        if other_id == primary_id or item["bay_id"] != primary_bay:
+            continue
+        if item["exit_time"] <= primary_release or item["entry_time"] >= primary_exit:
+            continue
+
+        due = int(blocks[other_id]["due_date"])
+        tardiness = max(0, int(item["exit_time"]) - due)
+        priority = w1 * tardiness
+        candidates.append((
+            priority,
+            -int(block_meta[other_id]["due"]),
+            int(block_meta[other_id]["proc"]),
+            other_id,
+        ))
+
+    candidates.sort()
+    return [other_id for _priority, _neg_due, _proc, other_id in candidates[:max_neighbors]]
+
+
+def _reinsert_orders(primary_id, neighbor_ids, block_meta):
+    variants = [[primary_id]]
+    if neighbor_ids:
+        variants.append([primary_id, neighbor_ids[0]])
+    if len(neighbor_ids) >= 2:
+        variants.append([primary_id, neighbor_ids[0], neighbor_ids[1]])
+
+    unique = []
+    seen = set()
+    for order in variants:
+        tail = sorted(
+            [block_id for block_id in order if block_id != primary_id],
+            key=lambda i: (
+                block_meta[i]["due"],
+                block_meta[i]["slack"],
+                -block_meta[i]["difficulty"],
+                i,
+            ),
+        )
+        key = tuple([primary_id] + tail)
+        if key not in seen:
+            seen.add(key)
+            unique.append(list(key))
+    return unique
+
+
+def _improve_tardy_reinsert(
+    prob_info,
+    solution,
+    result,
+    block_meta,
+    orientation_orders,
+    profile,
+    deadline,
+    check_feasibility,
+):
+    if result is None or not result.get("feasible"):
+        return solution, result
+
+    if profile.get("timelimit", 0.0) < 90.0:
+        return solution, result
+
+    assignments = _extract_assignments(solution)
+    blocks = prob_info["blocks"]
+    if assignments is None or len(assignments) != len(blocks):
+        return solution, result
+
+    remaining = deadline - time.time()
+    if remaining < 25.0:
+        return solution, result
+
+    max_primary, max_checks, max_neighbors = _reinsert_limits(profile, remaining)
+    if max_primary <= 0 or max_checks <= 0:
+        return solution, result
+
+    import baseline_greedy
+
+    weights = prob_info.get("weights", {})
+    w1 = weights.get("w1", 1.0)
+    w2 = weights.get("w2", 1.0)
+    w3 = weights.get("w3", 1.0)
+    avg_proc = profile.get("avg_proc", 0.0)
+    avg_layers = profile.get("avg_layers", 0.0)
+    search_strategy = baseline_greedy._search_strategy(
+        len(prob_info["bays"]),
+        len(blocks),
+        max(5.0, remaining),
+        avg_proc,
+        avg_layers,
+    )
+    max_candidates = max(10, min(36, search_strategy["max_candidates"]))
+    exit_time_weight = search_strategy["exit_time_weight"]
+    checks = 0
+
+    primary_blocks = _weighted_tardy_blocks(assignments, blocks, w1)
+    for _weighted_tardy, _tardiness, _exit_time, primary_id in primary_blocks[:max_primary]:
+        if checks >= max_checks or time.time() >= deadline - 1.2:
+            break
+
+        neighbors = _displacement_neighbors(
+            assignments,
+            block_meta,
+            blocks,
+            primary_id,
+            w1,
+            max_neighbors,
+        )
+        for reinsert_order in _reinsert_orders(primary_id, neighbors, block_meta):
+            if checks >= max_checks or time.time() >= deadline - 1.2:
+                break
+
+            removed_ids = set(reinsert_order)
+            try:
+                bays, bay_placed, bay_schedule, bay_loads, base_assignments = _build_reinsert_state(
+                    prob_info,
+                    assignments,
+                    removed_ids,
+                )
+                placed = baseline_greedy._place_blocks(
+                    reinsert_order,
+                    blocks,
+                    bays,
+                    bay_placed,
+                    bay_schedule,
+                    bay_loads,
+                    w1,
+                    w2,
+                    w3,
+                    forced_ids=set(),
+                    orientation_orders=orientation_orders,
+                    max_candidates=max_candidates,
+                    phase_deadline=deadline - 0.8,
+                    exit_time_weight=exit_time_weight,
+                    prev_assignments=assignments,
+                    log_interval=0,
+                )
+            except Exception:
+                continue
+
+            trial_assignments = dict(base_assignments)
+            for block_id, item in placed.items():
+                trial_assignments[block_id] = item
+            if len(trial_assignments) != len(blocks):
+                continue
+
+            trial_solution = _solution_from_assignments(trial_assignments)
+            checks += 1
+            try:
+                trial_result = check_feasibility(prob_info, trial_solution)
+            except Exception:
+                continue
+
+            if _better(trial_result, result):
+                assignments = trial_assignments
+                solution = trial_solution
+                result = trial_result
+                break
+
+    return solution, result
+
+
 def _profile_instance(prob_info, block_meta):
     n_bays = len(prob_info.get("bays", []))
     n_blocks = len(prob_info.get("blocks", []))
@@ -636,6 +878,7 @@ def algorithm(prob_info, timelimit=60):
 
     block_meta, orientation_orders = _preprocess(prob_info)
     profile = _profile_instance(prob_info, block_meta)
+    profile["timelimit"] = limit
     strategy = _strategy_for_profile(profile, limit)
     order_specs = _build_orders(prob_info, block_meta, profile)[:strategy["max_starts"]]
 
@@ -693,6 +936,16 @@ def algorithm(prob_info, timelimit=60):
             prob_info,
             best_solution,
             best_result,
+            orientation_orders,
+            profile,
+            deadline,
+            check_feasibility,
+        )
+        best_solution, best_result = _improve_tardy_reinsert(
+            prob_info,
+            best_solution,
+            best_result,
+            block_meta,
             orientation_orders,
             profile,
             deadline,
